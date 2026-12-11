@@ -1,0 +1,170 @@
+name: Host resource evidence
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  host-resource-probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - name: Collect read-only host evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          status=0
+          timeout 100s python3 -I - <<'PY' || status=$?
+          import errno
+          from fractions import Fraction
+          from itertools import islice
+          import json
+          import os
+          from pathlib import Path
+          import platform
+          import re
+          import shutil
+          import subprocess
+
+          def emit(section, **data):
+              print(json.dumps({"section": section, **data}, sort_keys=True), flush=True)
+
+          def read(path):
+              try:
+                  with Path(path).open(encoding="utf-8") as stream:
+                      return stream.read(16384).strip()
+              except OSError as error:
+                  return "[" + errno.errorcode.get(error.errno, "OS_ERROR") + "]"
+
+          def writable(path):
+              return os.access(path, os.W_OK | (os.X_OK if path.is_dir() else 0), effective_ids=True)
+
+          def mount_path(value):
+              return Path(re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), value))
+
+          limits = ("memory.max", "pids.max", "cpu.max")
+          controllers = {"memory", "pids", "cpu"}
+          emit("run", id=os.environ["GITHUB_RUN_ID"], attempt=os.environ["GITHUB_RUN_ATTEMPT"],
+               sha=os.environ["GITHUB_SHA"], workflow_sha=os.environ["GITHUB_WORKFLOW_SHA"],
+               event=os.environ["GITHUB_EVENT_NAME"], os=os.environ["RUNNER_OS"],
+               arch=os.environ["RUNNER_ARCH"], machine=platform.machine(), python=platform.python_version())
+          if platform.machine() != "x86_64" or os.environ["RUNNER_ARCH"] != "X64":
+              raise SystemExit("unexpected architecture")
+
+          for tool in ("gcc", "g++", "clang", "clang++", "as", "ld", "make", "cmake", "ninja", "pkg-config"):
+              command = shutil.which(tool)
+              if not command:
+                  emit("toolchain", tool=tool, result="MISSING")
+                  continue
+              try:
+                  version = subprocess.run([command, "--version"], capture_output=True, text=True,
+                                           errors="replace", timeout=4, env={"LC_ALL": "C", "PATH": os.defpath})
+                  emit("toolchain", tool=tool, exit=version.returncode,
+                       stdout=version.stdout.splitlines()[:2], stderr=version.stderr.splitlines()[:2])
+              except (OSError, subprocess.TimeoutExpired) as error:
+                  emit("toolchain", tool=tool, result=type(error).__name__)
+
+          selected = {"Uid", "Gid", "CapPrm", "CapEff", "NoNewPrivs", "Seccomp"}
+          status = {key: value.strip() for line in read("/proc/self/status").splitlines()
+                    for key, _, value in [line.partition(":")] if key in selected}
+          namespace_types = ("user", "mnt", "net", "pid", "ipc", "uts", "cgroup", "time")
+          sysctls = ("kernel/unprivileged_userns_clone", "kernel/apparmor_restrict_unprivileged_userns",
+                     "user/max_user_namespaces", "user/max_mnt_namespaces", "user/max_net_namespaces",
+                     "user/max_pid_namespaces")
+          emit("namespace_static", euid=os.geteuid(), egid=os.getegid(), status=status,
+               visible={name: Path("/proc/self/ns", name).is_symlink() for name in namespace_types},
+               policy={key: read(Path("/proc/sys", key)) for key in sysctls},
+               uid_map=read("/proc/self/uid_map"), creation_test="NOT_RUN")
+
+          mounts = {}
+          for line in Path("/proc/self/mountinfo").read_text().splitlines():
+              left, right = (part.split() for part in line.split(" - ", 1))
+              mounts[int(left[0])] = (mount_path(left[3]), mount_path(left[4]), right[0],
+                                      left[5].split(","), right[2].split(","))
+          membership = [line[3:] for line in read("/proc/self/cgroup").splitlines() if line.startswith("0::")]
+          emit("cgroup_membership", unified=membership)
+
+          def cgroup_attrs(path):
+              names = ("cgroup.type", "cgroup.controllers", "cgroup.subtree_control")
+              return {"control": {key: read(path / key) for key in names},
+                      "limits": {key: read(path / key) for key in limits},
+                      "write_access": {key: writable(path / key) for key in
+                                       (".", "cgroup.procs", "cgroup.threads", "cgroup.subtree_control", *limits)}}
+
+          for mount_id, (root, point, fs, mount_opts, super_opts) in mounts.items():
+              if fs != "cgroup2":
+                  continue
+              emit("cgroup_mount", id=mount_id, root=str(root), mount=str(point),
+                   mount_options=mount_opts, super_options=super_opts)
+              if len(membership) != 1 or not Path(membership[0]).is_relative_to(root):
+                  emit("cgroup_view", id=mount_id, result="MEMBERSHIP_NOT_MAPPED")
+                  continue
+              group = point / Path(membership[0]).relative_to(root)
+              if not group.is_dir():
+                  emit("cgroup_view", id=mount_id, result="MEMBERSHIP_DIRECTORY_NOT_VISIBLE")
+                  continue
+              rows = []
+              for path in (group, *group.parents):
+                  if not path.is_relative_to(point):
+                      break
+                  attrs = cgroup_attrs(path)
+                  rows.append(attrs)
+                  emit("cgroup_ancestor", id=mount_id, path=str(root / path.relative_to(point)),
+                       level=len(rows) - 1, **attrs)
+              values = {key: [row["limits"][key] for row in rows] for key in limits}
+              cpus = [Fraction(int(quota), int(period)) for raw in values["cpu.max"]
+                      if re.fullmatch(r"[0-9]+ [1-9][0-9]*", raw) for quota, period in [raw.split()]]
+              finite = {key: min((int(value) for value in values[key] if value.isdecimal()), default=None)
+                        for key in ("memory.max", "pids.max")}
+              finite["cpu.max"] = str(min(cpus)) if cpus else None
+              emit("cgroup_visible_bound", id=mount_id, finite_shared_ceiling=finite,
+                   unobserved_values={key: sum(raw.startswith("[") for raw in items)
+                                      for key, items in values.items()}, mount_root=str(root))
+              count = 0
+              candidates = 0
+              try:
+                  with os.scandir(group) as children:
+                      entries = list(islice(children, 129))
+                  for child in entries[:128]:
+                      if not child.is_dir(follow_symlinks=False):
+                          continue
+                      count += 1
+                      attrs = cgroup_attrs(Path(child.path))
+                      parent_control = rows[0]["control"]["cgroup.subtree_control"].split()
+                      plausible = ("rw" in mount_opts and "rw" in super_opts
+                                   and rows[0]["write_access"]["cgroup.procs"]
+                                   and controllers.issubset(parent_control)
+                                   and all(attrs["write_access"][key] for key in ("cgroup.procs", *limits)))
+                      candidates += int(plausible)
+                      if plausible:
+                          emit("cgroup_child_static_candidate", id=mount_id, index=count, **attrs)
+                  emit("cgroup_delegation", id=mount_id, children_seen=count, scan_capped=len(entries) > 128,
+                       plausible_existing_children=candidates, write_or_migration_test="NOT_RUN")
+              except OSError as error:
+                  emit("cgroup_delegation", id=mount_id, result=errno.errorcode.get(error.errno, "OS_ERROR"))
+
+          quota_keys = {"quota", "usrquota", "grpquota", "prjquota", "uquota", "gquota", "pquota",
+                        "usrjquota", "grpjquota", "uqnoenforce", "gqnoenforce", "pqnoenforce"}
+          for label in ("GITHUB_WORKSPACE", "RUNNER_TEMP"):
+              path = Path(os.environ[label])
+              try:
+                  descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+                  try:
+                      info = read(Path("/proc/self/fdinfo", str(descriptor)))
+                      mount_id = int(re.search(r"(?m)^mnt_id:\s*(\d+)$", info)[1])
+                  finally:
+                      os.close(descriptor)
+                  root, point, fs, mount_opts, super_opts = mounts[mount_id]
+                  keys = {option.split("=")[0] for option in mount_opts + super_opts}
+                  emit("storage", directory=label, mount_id=mount_id, fs=fs, mount=str(point),
+                       mount_root=str(root), write_access=writable(path), quota_mount_keys=sorted(keys & quota_keys),
+                       tmpfs_size=[option for option in super_opts if fs == "tmpfs" and option.startswith("size=")],
+                       quota_tools={tool: bool(shutil.which(tool)) for tool in ("quota", "xfs_quota")},
+                       task_hard_quota="NOT_PROVEN")
+              except (OSError, KeyError, TypeError, ValueError) as error:
+                  emit("storage", directory=label, result=type(error).__name__, task_hard_quota="NOT_PROVEN")
+          emit("end", collection="COMPLETE", scope="READ_ONLY")
+          PY
+          printf 'PROBE_EXIT_CODE=%s\n' "$status"
+          exit "$status"
