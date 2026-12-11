@@ -1,0 +1,29 @@
+name: Host access probe
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  host-probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify Linux x64 and temporary storage
+        shell: bash
+        run: |
+          set -euo pipefail
+          machine=$(uname -m)
+          uid=$(id -u)
+          printf 'runner_os=%s\nrunner_arch=%s\nmachine=%s\nuid=%s\n' "$RUNNER_OS" "$RUNNER_ARCH" "$machine" "$uid"
+          test "$RUNNER_OS" = Linux
+          test "$RUNNER_ARCH" = X64
+          test "$machine" = x86_64
+          test "$uid" -ne 0
+          file=$(mktemp "$RUNNER_TEMP/host-probe.XXXXXX")
+          trap 'rm -f -- "$file"' EXIT
+          printf '%s\n' host-probe-ok > "$file"
+          test "$(cat -- "$file")" = host-probe-ok
+          printf 'marker_sha256=%s\n' "$(sha256sum < "$file" | cut -d ' ' -f 1)"
+          printf '%s\n' HOST_PROBE_PASS
